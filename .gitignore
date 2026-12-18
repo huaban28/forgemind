@@ -6,3 +6,5 @@ __pycache__/
 *.png
 *.stl
 *.gcode
+!docs/hero.jpg
+!docs/hero.svg
