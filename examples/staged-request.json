@@ -1,0 +1,8 @@
+{
+  "request_id": "<32 hex chars, unique per staged job>",
+  "plate_id": "<32 hex chars, identifies the sliced plate>",
+  "slot": 4,
+  "toolpath_sha256": "<sha256 of review.gcode>",
+  "preview_sha256": "<sha256 of preview image>",
+  "created": 0
+}

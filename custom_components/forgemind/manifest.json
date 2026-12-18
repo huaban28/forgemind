@@ -1,0 +1,10 @@
+{
+  "domain": "forgemind",
+  "name": "ForgeMind",
+  "version": "0.1.0",
+  "documentation": "https://github.com/huaban28/forgemind",
+  "dependencies": ["anycubic_cloud", "persistent_notification"],
+  "codeowners": [],
+  "integration_type": "service",
+  "iot_class": "cloud_push"
+}
