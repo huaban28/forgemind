@@ -69,7 +69,12 @@ probably don't need this. ForgeMind earns its keep when something
    duplicate or phantom prints happen. `uncertain` is never
    auto-retried and the plate stays consumed, so a second press
    can never double-print.
-5. **Bed-camera proof.** `tools/bed_grab.py` grabs one frame from
+5. **Stale ("zombie") job handling.** Cloud printers can wedge a
+   job in `downloading` at 0% forever — heaters off, printer idle,
+   cancel and power-cycle don't clear it, and a naive gate then
+   refuses every future print as "busy". ForgeMind names that
+   state instead of pretending it's printing (see Example 5).
+6. **Bed-camera proof.** `tools/bed_grab.py` grabs one frame from
    a bed-facing camera on demand (single RTSP consumer via go2rtc,
    connects only while grabbing — continuous pulls wedge some
    cameras). A missing, stale, tiny, or byte-identical frame means
@@ -135,6 +140,53 @@ are visible in one glance — exactly the failure a progress bar
 hid the first time. If the camera is offline, the verdict is
 "unverified — check the bed", never a silent pass.
 
+### 5. The cloud job stuck at "downloading 0%"
+
+A real incident: a dispatched job sat in the vendor cloud at
+`downloading`, 0%, for 40+ minutes. The printer itself was idle —
+heaters at 0 °C target, screen on the home page — but the cloud
+record said a job was in progress, cancel from the app and from
+Home Assistant did nothing, and power-cycling the printer didn't
+clear it. Every subsequent print was refused as "printer busy":
+the gate was correct about the record and wrong about reality.
+
+ForgeMind v1.5.0 handles this explicitly, and conservatively:
+
+- **Detection is strict.** A job is *stale* only if **all** of
+  these hold: status `downloading`/`checking`, progress exactly
+  0%, at least 10 minutes old (a normal cloud download takes
+  seconds), both heater targets 0, and the printer reports
+  online, available, not busy, not paused. Any missing or
+  unknown field means *not stale* — fail closed.
+- **Stale still blocks Start**, but the card turns red and says
+  **"Stale job"** with the job name and age — never "Printing".
+  Nothing auto-clears; a wedged cloud record is not something
+  software should silently decide to ignore.
+- **An admin clears it by name.** After checking the printer
+  screen and a freshly reopened vendor app show no real job, the
+  admin runs the `forgemind.clear_zombie_job` action with the
+  exact stale job name and `confirm: CLEAR`. The gate re-reads
+  the printer from the cloud at that moment, re-checks every
+  stale condition for that exact job instance, and only then
+  records a marker. It sends **no** order to the cloud — no
+  cancel, no delete, no start.
+- **Cleared is amber, never green.** While that exact job stays
+  inert, the printer reads idle and Start works, but the card
+  keeps an amber warning to watch the printer. A different job,
+  or the same name with a different instance id, is not covered
+  by the marker and blocks as usual.
+- **Resurrection alarms.** If the cleared job shows any sign of
+  life — progress above 0, a heater target, busy/paused — the
+  status flips to a red **"Zombie alarm"** in every state and
+  Start is blocked. There is no auto-recovery from the alarm;
+  a human looks at the printer.
+
+The residual risk is stated plainly: nobody outside the vendor
+knows whether their cloud might replay a wedged job later. The
+mitigations are the exact-instance marker, the resurrection
+alarm, and watching the first minutes of the next print — not
+pretending the record doesn't exist.
+
 ## Architecture
 
 ```
@@ -164,14 +216,15 @@ adapter never decides job state, the receipt state machine does.
 
 - `custom_components/forgemind/` — Home Assistant custom
   integration: the Start button, the color status sensor, the
-  receipt state machine.
+  receipt state machine, and `zombie.py`, the stale-cloud-job
+  detector behind Example 5.
 - `tools/temp_gate.py` — slice temperature gate (config + G-code).
 - `tools/bed_grab.py` — fail-closed on-demand bed snapshot via a
   go2rtc frame API. Camera credentials live in a `0600` env file
   on your own machine, never in this repo.
 - `examples/` — material profile, good/bad slice configs, staged
   request shape.
-- `tests/` — 143 tests, no Home Assistant or printer needed:
+- `tests/` — 269 tests, no Home Assistant or printer needed:
   `python -m pytest tests/ -q`
 
 ## Verified hardware / adapter status
@@ -215,6 +268,9 @@ is the point.
   before dispatch; the reviewed bytes are the sent bytes.
 - Exactly-once: claim-before-send, consumed plates never re-send,
   `uncertain` never auto-retries.
+- A stale cloud job is never auto-cleared: an admin clears one
+  exact job instance by name after checking the printer, and any
+  sign of life from it raises a blocking alarm.
 - Version pin on the cloud integration; mismatch refuses.
 - No network listener, no credentials in this repo.
 - This is a reliability layer, not unattended-printing magic. A
@@ -242,6 +298,12 @@ LAN Mode disconnects the cloud account and kills cloud dispatch.
 If your printer does local control well, an adapter can use it —
 the gates don't care how bytes travel.
 
+**The cloud says a job is downloading at 0% forever. Now what?**
+Check the printer screen and the vendor app. If no real job
+exists and the status sensor shows a red "Stale job", run the
+`forgemind.clear_zombie_job` action (Settings → Tools → Actions)
+with the exact job name and `confirm: CLEAR`. See Example 5.
+
 **What if the camera dies?** Completion is reported unverified.
 ForgeMind never upgrades "no evidence" to "success".
 
@@ -254,7 +316,7 @@ ForgeMind 是给 AI 操作 3D 打印机加的可靠性层：AI 负责切片和
 验证打印机真的接单（回执状态机，不确定绝不自动重试），打完
 抓一张床面摄像头帧亲眼验成型，不信 100%。源于一次真实翻车：
 切片脚本漏设床面类型，热床 35°C 打 PLA，打印机报 100%，实
-际全翘边拉丝。人只做两件事：清床面、装好料，然后点 Start。
+际全翘边拉丝。云端任务卡在 downloading 0% 不动（加热关、打印机空闲、取消不掉）时，系统会标红 Stale job 挡住 Start，管理员核对打印机后按任务名手动清除，旧任务若复活立刻红色报警。人只做两件事：清床面、装好料，然后点 Start。
 
 ## License
 

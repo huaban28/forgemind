@@ -6,7 +6,7 @@ gate-adjusted message, blocked recovery). No HA needed.
 import json,sys,time
 from pathlib import Path
 import pytest
-sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0,str(Path(__file__).resolve().parent.parent/'custom_components'/'forgemind'))
 import state
 from state import (Status,apply_tick,classify_consumed,classify_printer,
                    printer_idle,gate_info,start_available,status_color)

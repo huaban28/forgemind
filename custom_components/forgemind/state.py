@@ -35,9 +35,29 @@ transient printer/ACE condition returns to 'staged' (button available
 again) once the printer is idle / the ACE slot checks out, inside the
 staged window; every other blocked/final/in-progress state keeps the
 button unavailable. The press itself still runs every safety gate.
+
+v1.5.0 (2026-12-20, stale-job incident, see zombie.py): Anycubic Cloud
+kept a cloud job at downloading 0% for 40+ min with heaters off
+on an idle printer; v1.4.x called it printing and greyed Start forever.
+printer_idle()/classify_printer() now consult zombie.assess(): a job
+that is downloading/checking at 0%, >=10 min old, heaters 0, printer
+available and not busy/paused, is reported as reason
+'stale_downloading' (red, label 'Stale job', never 'Printing'; Start
+still blocked; NO auto-clear -- the message tells the admin to check
+the printer screen/app and run forgemind.clear_zombie_job). Only
+after that explicit clear, and only while the exact same job instance
+stays inert, is the printer idle again (reason 'zombie_cleared', Start
+available but amber with a watch-the-printer warning). If the cleared
+job shows any sign of life the reason is 'zombie_resurrected': a red
+'Zombie alarm' in every state, Start blocked, never auto-recovered.
+Missing/unknown data never reads as stale or cleared (fail closed).
 """
 import json,logging,os,re,time
 from pathlib import Path
+try:
+    from .zombie import assess
+except ImportError:  # loaded top-level by the tests (impl/ on sys.path)
+    from zombie import assess
 
 _LOGGER=logging.getLogger(__name__)
 
@@ -51,14 +71,19 @@ READY_REASONS=('staged','preflight_ok')
 # again. ACE reasons additionally need the slot to check out (ace_ok).
 ACE_BLOCKED=('ace_check_failed','ace_slot_empty','ace_slot_not_ready',
              'ace_material','ace_mapping_failed')
+# 'stale_downloading' recovers once an admin clears the stale job (or
+# the cloud drops it) inside the staged window. 'zombie_resurrected' is
+# deliberately NOT here: that alarm verdict stays until the staged
+# window expires via the normal tick path.
 RECOVERABLE_BLOCKED=('printer_busy','printer_offline','printer_unavailable',
                      'printer_check_timeout','printer_not_found',
-                     'integration_unavailable')+ACE_BLOCKED
+                     'integration_unavailable',
+                     'stale_downloading')+ACE_BLOCKED
 KEEP=object()  # set() field sentinel: leave the current value alone
 
 # ---- human-readable messages (the obvious feedback the operator asked for) ----
 def idle_message():
-    return 'No staged print. Stage a print to enable Start.'
+    return 'No staged print. Ask your agent to stage one.'
 def staged_message(grams,slot):
     amount=f'{grams:g} g PLA, ' if isinstance(grams,(int,float)) else ''
     return (f'Staged print ready: {amount}ACE slot {slot}. Check the bed is '
@@ -194,7 +219,7 @@ class Status:
                     printer_reason=self.printer_reason)
 
 # ---- Start-button gate: staged ready AND printer idle ----
-def printer_idle(printer):
+def printer_idle(printer,cleared=None,now=None):
     """(idle, reason, message) from the printer's cached attrs -- the
     same idle definition engine.check() enforces, minus the ACE checks
     (those stay a press-time preflight). Local attr reads only, no cloud
@@ -202,7 +227,14 @@ def printer_idle(printer):
     the 15 s tick. Busy/paused are tested before is_available: on the
     real printer is_available is False while printing, so the other
     order would call every print merely 'unavailable'. Fail closed:
-    anything unknown or broken is not idle."""
+    anything unknown or broken is not idle.
+
+    v1.5.0: after the offline check, zombie.assess() runs first:
+    stale -> (False,'stale_downloading'), resurrected -> (False,
+    'zombie_resurrected'), cleared -> (True,'zombie_cleared',warning):
+    the ONLY case where an in-progress job reads as idle. Offline stays
+    first: a cached in-progress record on an offline printer is
+    reported as offline, not as a resurrection."""
     if printer is None:
         return (False,'printer_not_found','Kobra 3 V2 printer not found in '
                 'Anycubic Cloud — Start is unavailable.')
@@ -210,6 +242,13 @@ def printer_idle(printer):
         if not printer.printer_online:
             return (False,'printer_offline','Printer appears offline — '
                     'Start is unavailable.')
+        zombie=assess(printer,cleared,now)
+        if zombie['kind']=='stale':
+            return (False,'stale_downloading',zombie['message'])
+        if zombie['kind']=='resurrected':
+            return (False,'zombie_resurrected',zombie['message'])
+        if zombie['kind']=='cleared':
+            return (True,'zombie_cleared',zombie['message'])
         if printer.latest_project_print_is_paused:
             return (False,'printer_busy','Printer is paused on another '
                     'job — Start is unavailable until it is idle.')
@@ -225,15 +264,27 @@ def printer_idle(printer):
     return (True,None,None)
 
 def status_color(state,reason,printer_idle,printer_reason,available):
-    """Dashboard colour. Precedence: red blocked/uncertain (needs
-    attention) > amber in-progress/printing > green ready/accepted >
-    red staged-but-cannot-start (offline/unavailable/unknown) > amber
+    """Dashboard colour. Precedence: red zombie alarm > red
+    blocked/uncertain (needs attention) > amber in-progress/printing >
+    red stale job > amber cleared-zombie caution (idle/staged, even
+    when Start is available) > green ready/accepted > red
+    staged-but-cannot-start (offline/unavailable/unknown) > amber
     already-submitted caution > grey idle/no job/declined/checking.
     printer_reason 'printer_busy' covers printing and paused. The
     lovelace markdown template mirrors this mapping as a fallback when
-    the sensor's color attribute is absent (pre-v1.4.0 deploy)."""
+    the sensor's color attribute is absent (pre-v1.4.0 deploy).
+
+    v1.5.0: a stale job is red in every non-running state, idle
+    included: unlike a real print it never finishes by itself, so it
+    needs an admin action (check printer, clear_zombie_job) -- amber
+    ("wait") would be wrong. A cleared zombie is amber, never green:
+    Start may be available but the printer needs watching."""
+    if printer_reason=='zombie_resurrected':return 'red'
     if state in ('blocked','uncertain'):return 'red'
     if state in IN_PROGRESS or printer_reason=='printer_busy':return 'amber'
+    if printer_reason=='stale_downloading':return 'red'
+    if printer_reason=='zombie_cleared' and state in ('idle','staged'):
+        return 'amber'
     if available or state in ('accepted','accepted_verified'):return 'green'
     if state=='staged' and printer_reason in (
             'printer_offline','printer_unavailable','printer_not_found',
@@ -252,13 +303,18 @@ def display_label(state,printer_reason,printer_message,available):
     phases, then printing/paused, then ready/accepted, else the
     staged/idle/offline wording. printer_reason 'printer_busy' covers
     both printing and paused; printer_message (our own string from
-    printer_idle()) distinguishes them."""
+    printer_idle()) distinguishes them.
+
+    v1.5.0: 'Zombie alarm' overrides everything (a cleared stale job
+    came alive); a stale job reads 'Stale job', never 'Printing'."""
+    if printer_reason=='zombie_resurrected':return 'Zombie alarm'
     if state=='blocked':return 'Blocked'
     if state=='uncertain':return 'Uncertain'
     if state in IN_PROGRESS:return state.title()
     if printer_reason=='printer_busy':
         return ('Paused' if printer_message and 'paused' in printer_message
                 else 'Printing')
+    if printer_reason=='stale_downloading':return 'Stale job'
     if available:return 'Ready'
     if state in ('accepted','accepted_verified'):return 'Accepted'
     if state=='already_submitted':return 'Already submitted'
@@ -305,6 +361,24 @@ def gate_info(status,now=None):
         reason=status.printer_reason or reason
     elif status.state=='idle' and status.printer_reason=='printer_busy':
         message=('Printer is printing. '+status.message)
+    elif status.state=='idle' and status.printer_reason=='stale_downloading' \
+            and status.printer_message:
+        # Not 'Printer is printing.': name the stale job + clear route.
+        message=status.printer_message+' '+status.message
+        reason='stale_downloading'
+    if available and status.printer_reason=='zombie_cleared' \
+            and status.printer_message:
+        message=f'{message} {status.printer_message}'
+    elif status.state=='idle' and status.printer_reason=='zombie_cleared' \
+            and status.printer_message:
+        message=f'{message} {status.printer_message}'
+    if status.printer_reason=='zombie_resurrected':
+        # Alarm overrides whatever the staged state (idle too). The
+        # stored status.message is untouched underneath.
+        message=status.printer_message or ('ALARM: a cleared stale job '
+                                           'shows signs of life. Start '
+                                           'print is blocked.')
+        reason='zombie_resurrected'
     return dict(available=available,
                 color=status_color(status.state,status.reason,
                                    status.printer_idle,status.printer_reason,
@@ -345,7 +419,7 @@ def classify_consumed(receipt_status,plate_id,sent_at=None):
             'is unknown. Check the printer and Anycubic Cloud. '
             'Do not press again.')
 
-def classify_printer(printer,slot):
+def classify_printer(printer,slot,cleared=None,now=None):
     """Explain a failed engine.check() from the printer's current attrs.
 
     Diagnostic only: engine.check() remains the authority (it also checks
@@ -353,18 +427,31 @@ def classify_printer(printer,slot):
     when nothing here explains the failure. Attrs come from check()'s own
     cloud update, so a busy/offline reading is fresh unless that update
     itself failed, hence 'appears' in the wording.
+
+    v1.5.0: zombie kinds come right after the offline check and before
+    the is_available/paused/busy checks, so a stale job (available=True)
+    and a resurrected one (possibly unavailable/busy/paused) get their
+    own reason. A cleared zombie explains nothing: fall through to the
+    ACE checks (skipping the in-progress check it would otherwise trip).
     """
     try:
         if not printer.printer_online:
             return ('printer_offline','Printer appears offline. No order sent; '
                     'check the printer, then press Start again.')
-        if not printer.is_available:
+        zombie=assess(printer,cleared,now)
+        if zombie['kind']=='stale':
+            return ('stale_downloading',zombie['message']+' No order sent.')
+        if zombie['kind']=='resurrected':
+            return ('zombie_resurrected',zombie['message']+' No order sent.')
+        if zombie['kind']=='cleared':
+            pass  # the in-progress record is the cleared zombie: ACE next
+        elif not printer.is_available:
             return ('printer_unavailable','Printer appears unavailable. No order '
                     'sent; check the printer, then press Start again.')
-        if printer.latest_project_print_is_paused:
+        elif printer.latest_project_print_is_paused:
             return ('printer_busy','Printer appears paused on another job. '
                     'No order sent.')
-        if printer.is_busy or printer.latest_project_print_in_progress:
+        elif printer.is_busy or printer.latest_project_print_in_progress:
             return ('printer_busy','Printer appears busy with another job. '
                     'No order sent.')
         if printer.connected_ace_units!=1:

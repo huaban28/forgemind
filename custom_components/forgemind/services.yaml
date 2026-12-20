@@ -1,0 +1,78 @@
+preflight:
+  name: "Preflight only"
+  description: "Use the ForgeMind request code. Confirm print uploads and starts the printer. A successful preflight within two minutes is required."
+  fields:
+    confirmation:
+      name: "ForgeMind confirmation code"
+      required: true
+      selector:
+        text:
+    slot:
+      name: "ACE Pro PLA slot"
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 4
+          step: 1
+          mode: box
+decline:
+  name: "Decline this request"
+  description: "Use the ForgeMind request code. Confirm print uploads and starts the printer. A successful preflight within two minutes is required."
+  fields:
+    confirmation:
+      name: "ForgeMind confirmation code"
+      required: true
+      selector:
+        text:
+    slot:
+      name: "ACE Pro PLA slot"
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 4
+          step: 1
+          mode: box
+confirm_print:
+  name: "Confirm and START physical printing"
+  description: "Use the ForgeMind request code. Confirm print uploads and starts the printer. A successful preflight within two minutes is required."
+  fields:
+    confirmation:
+      name: "ForgeMind confirmation code"
+      required: true
+      selector:
+        text:
+    slot:
+      name: "ACE Pro PLA slot"
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 4
+          step: 1
+          mode: box
+    bed_clear:
+      name: "I verified the bed is clear, the printer is ready, and the preview and PLA slot match"
+      required: true
+      selector:
+        boolean:
+    start:
+      name: "Type START to upload and physically print this plate now"
+      required: true
+      selector:
+        text:
+clear_zombie_job:
+  name: "Clear stale (zombie) printer job"
+  description: "Admin only. Use ONLY after the printer screen and a freshly reopened Anycubic app both show no real job. Does NOT cancel or delete anything in Anycubic Cloud and sends no order; it only makes the Start gate ignore this exact stale job (downloading/checking at 0% for 10+ min, heaters off) while it stays inert. If that job later heats, moves or prints, the dashboard raises a Zombie alarm and Start is blocked."
+  fields:
+    job_name:
+      name: "Exact stale job name (as shown in the ForgeMind Status message)"
+      required: true
+      selector:
+        text:
+    confirm:
+      name: "Type CLEAR to confirm you checked the printer screen and the app"
+      required: true
+      selector:
+        text:

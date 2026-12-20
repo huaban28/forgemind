@@ -85,6 +85,26 @@ Listeners live for the HA lifetime, like the tick: this YAML
 integration has no unload. A transiently blocked staged print returns
 to 'staged' when the cause clears inside its window. No safety gate
 changed: a press still re-runs admin/scan/bundle/preflight/pin/claim.
+
+v1.5.0 (2026-12-20, stale-job incident): a cloud job sat in
+Anycubic Cloud at downloading 0% for 40+ min with heaters off on an idle,
+available printer (cancel x3 + power cycle did not clear it) and v1.4.x
+blocked Start with printer_busy forever. zombie.assess() now names such
+a job 'stale' (downloading/checking, 0%, >=10 min old, heater targets
+0, printer online/available/not busy/not paused -- all required, any
+unknown => not stale). Stale still blocks Start, red 'Stale job', and
+NEVER auto-clears. New admin-only service clear_zombie_job (job_name =
+the exact stale job name, confirm = CLEAR; same admin rule and lock as
+the print services) re-reads the printer from the cloud at press time,
+requires assess()=='stale' for that exact name, and atomically writes
+forgemind_receipts/zombie_cleared.json (name + project id +
+created_timestamp). It sends NO cloud order (no cancel/delete/start).
+The marker is loaded at setup, re-read on every 15 s tick (so a marker
+written before an HA restart, or externally, is honoured; corrupt =>
+no clear) and used as data only by refresh_gate/check/transmit/verify/
+classify_printer: the printer reads idle only while that exact job
+stays inert; if it shows any sign of life the gate raises a red
+'Zombie alarm' and Start stays blocked.
 """
 import asyncio,time,json,logging,os
 from pathlib import Path
@@ -99,6 +119,7 @@ from homeassistant.helpers.event import (async_track_time_interval,
                                          async_track_state_change_event)
 from datetime import timedelta
 from .engine import require,bundle,receipt,claim,check,transmit,validate_time,verify,pinned_version,PIN
+from .zombie import assess,make_marker,read_cleared,write_cleared
 from .state import (Status,apply_tick,classify_consumed,classify_printer,
                     printer_idle,ACE_BLOCKED,
                     scan_latest,find_by_code,consumed_info,IN_PROGRESS,
@@ -129,6 +150,9 @@ async def async_setup(hass,config):
     passed={}
     status=Status()
     grams_by_rid={}
+    # Admin-cleared stale job marker (data only; None = nothing cleared).
+    # version guards the tick reload against racing a fresh clear.
+    zombie={'marker':None,'version':0}
     # Read once: the loaded integration code only changes on HA restart.
     pinned,installed=await hass.async_add_executor_job(pinned_version,base/'custom_components'/'anycubic_cloud'/'manifest.json')
     def marker():
@@ -136,6 +160,19 @@ async def async_setup(hass,config):
         p.write_text(json.dumps({'started':started}))
         p.chmod(0o644)
     await hass.async_add_executor_job(marker)
+    try:
+        zombie['marker']=await hass.async_add_executor_job(read_cleared,base)
+    except Exception:
+        zombie['marker']=None  # fail closed: no clear
+    async def reload_cleared():
+        # Re-read the marker (executor); refresh the gate only on change.
+        # A clear that lands while this read is in flight wins.
+        version=zombie['version']
+        try:marker=await hass.async_add_executor_job(read_cleared,base)
+        except Exception:marker=None
+        if version!=zombie['version'] or marker==zombie['marker']:return
+        zombie['marker']=marker;zombie['version']+=1
+        refresh_gate()
     def show(state,message,reason,req=None,grams=KEEP,clear=False):
         fields={}
         if clear:
@@ -176,6 +213,7 @@ async def async_setup(hass,config):
         code=best['request_id'][:12]+'-'+best['toolpath_sha256'][:12]
         return code,best['slot']
     async def notify(_):
+        await reload_cleared()
         generation=status.generation
         fresh,latest_info=await hass.async_add_executor_job(tick_scan)
         if status.generation!=generation:
@@ -234,14 +272,15 @@ async def async_setup(hass,config):
             idle,reason,message=printer_idle(None)
             status.apply_printer_gate(idle,reason,message)
             return
-        idle,reason,message=printer_idle(printer)
+        cleared=zombie['marker']
+        idle,reason,message=printer_idle(printer,cleared)
         ace_ok=None
         if status.state=='blocked' and status.reason in ACE_BLOCKED \
                 and status.slot:
             # Only an ACE-blocked recovery needs the slot re-checked;
             # initial availability is staged+idle, ACE stays a
             # press-time preflight (cached ACE attrs may lag the cloud).
-            try:ace_ok=classify_printer(printer,status.slot) is None
+            try:ace_ok=classify_printer(printer,status.slot,cleared) is None
             except Exception:ace_ok=False
         status.apply_printer_gate(idle,reason,message,ace_ok=ace_ok)
     gate_listeners={'coordinators':set(),'entities':()}
@@ -549,7 +588,8 @@ async def async_setup(hass,config):
                 show('preflight',preflight_message(),'preflight',req=req,grams=grams)
                 try:
                     async with asyncio.timeout(45):
-                        await check(printer,req['slot'],grams)
+                        await check(printer,req['slot'],grams,
+                                    cleared=zombie['marker'])
                 except TimeoutError:
                     raise _Blocked('Printer/ACE check timed out. No order sent; '
                                    'check the printer, then press Start again.',
@@ -557,7 +597,8 @@ async def async_setup(hass,config):
                 except asyncio.CancelledError:
                     raise
                 except Exception:
-                    explained=classify_printer(printer,req['slot'])
+                    explained=classify_printer(printer,req['slot'],
+                                               zombie['marker'])
                     if explained is None:
                         explained=('ace_mapping_failed',
                                    'ACE slot mapping check failed. No order sent.')
@@ -638,7 +679,9 @@ async def async_setup(hass,config):
                  req=req,grams=grams)
             phase='transmit'
             async with asyncio.timeout(120):
-                sent=await transmit(printer,req,data,grams,AnycubicStartPrintRequestCloud)
+                sent=await transmit(printer,req,data,grams,
+                                    AnycubicStartPrintRequestCloud,
+                                    cleared=zombie['marker'])
             phase='receipt'
             # Synchronous receipts (see module docstring): cancellation
             # cannot be delivered mid-write, so 'sent' and the final
@@ -649,7 +692,8 @@ async def async_setup(hass,config):
                  req=req,grams=grams)
             phase='verify'
             async with asyncio.timeout(100):
-                seen=await verify(printer,req,sent['msgid'])
+                seen=await verify(printer,req,sent['msgid'],
+                                  cleared=zombie['marker'])
             status_name=seen.pop('status')
             phase='receipt'
             receipt(base,req,status_name,**sent,**seen)
@@ -795,13 +839,108 @@ async def async_setup(hass,config):
             except Exception:
                 raise HomeAssistantError('No staged print request inside its ten-minute window. Ask your agent to re-stage.') from None
             await perform(service,code,slot,context.user_id,context.parent_id)
+    async def clear_zombie_check(job_name,confirm):
+        """Press-time re-check for clear_zombie_job; under the lock.
+        Returns the user-facing outcome; raises HomeAssistantError with a
+        distinct message (and writes NO marker) on any refusal. Never
+        sends a cloud order: only update_info_from_api (a read)."""
+        if confirm!='CLEAR':
+            raise HomeAssistantError('Type CLEAR in the confirm field to '
+                                     'clear a stale job. Nothing was changed.')
+        if not isinstance(job_name,str) or not job_name.strip():
+            raise HomeAssistantError('job_name is required: the exact name of '
+                                     'the stale job. Nothing was changed.')
+        try:
+            printer=target()
+        except Exception:
+            raise HomeAssistantError('Kobra 3 V2 printer not found in Anycubic '
+                                     'Cloud. Nothing was changed.') from None
+        try:
+            async with asyncio.timeout(45):
+                await printer.update_info_from_api(with_project=True)
+        except TimeoutError:
+            raise HomeAssistantError('Printer check timed out. Nothing was '
+                                     'changed; try again.') from None
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            raise HomeAssistantError('Could not refresh the printer from '
+                                     'Anycubic Cloud. Nothing was changed.') from None
+        try:online=printer.printer_online is True
+        except Exception:online=False
+        if not online:
+            raise HomeAssistantError('Printer appears offline; a stale job '
+                                     'cannot be confirmed. Nothing was changed.')
+        now=time.time()
+        z=assess(printer,zombie['marker'],now)
+        if z['kind'] in ('stale','cleared') and z['name']!=job_name:
+            raise HomeAssistantError(
+                f"job_name {job_name!r} does not match the current stale job "
+                f"{z['name']!r}. Nothing was changed.")
+        if z['kind']=='cleared':
+            return ('already',z)
+        if z['kind']=='none':
+            raise HomeAssistantError('The printer shows no in-progress job; '
+                                     'there is nothing to clear. Nothing was '
+                                     'changed.')
+        if z['kind']=='resurrected':
+            raise HomeAssistantError(z['message'])
+        if z['kind']!='stale':
+            signs=', '.join(z['signs']) or 'state unknown'
+            raise HomeAssistantError(
+                f"Job {z['name']!r} is not a stale job ({signs}). Only a job "
+                'downloading/checking at 0% for 10+ min with heaters off on '
+                'an available printer can be cleared. Nothing was changed.')
+        try:
+            marker=make_marker(z,now)
+            await hass.async_add_executor_job(write_cleared,base,marker)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _LOGGER.exception('ForgeMind: zombie marker write failed')
+            raise HomeAssistantError('Could not record the cleared stale job. '
+                                     'Start stays blocked.') from None
+        zombie['marker']=marker;zombie['version']+=1
+        return ('cleared',z)
+    async def clear_zombie_job(call):
+        # Admin-only, same rule + lock as the print services. Never
+        # auto-invoked; never cancels/deletes/starts anything in the cloud.
+        ctx=call.context
+        await require_admin(ctx.user_id,ctx.parent_id)
+        if lock.locked():raise busy_error()
+        async with lock:
+            try:
+                outcome,z=await clear_zombie_check(call.data.get('job_name'),
+                                                   call.data.get('confirm'))
+            finally:
+                # Gate snapshot shows the stale/cleared/alarm reason; no
+                # status.set, so a final/blocked verdict is never clobbered.
+                refresh_gate()
+        if outcome=='already':
+            pn.async_create(hass,f"Stale job {z['name']} was already cleared; "
+                            'nothing changed. '+z['message'],
+                            title='ForgeMind · Stale job')
+            return
+        pn.async_create(hass,
+            f"Cleared stale job {z['name']} (id {z['id']}, {z['status']} 0% for "
+            f"{z['age']//60} min, heaters off). Nothing was cancelled or sent "
+            'in Anycubic Cloud: the Start gate now ignores this exact job '
+            'only while it stays downloading/checking at 0% with heaters '
+            'off. If it heats, moves or prints, the dashboard shows a Zombie '
+            'alarm and Start is blocked. Watch the printer during the next '
+            'print; delete the old task/file in the Anycubic app if offered.',
+            title='ForgeMind · Stale job cleared')
     hass.data[DOMAIN]={'run_latest':run_latest,'start_print':start_print,
-                       'status':status,'refresh_gate':refresh_gate}
+                       'status':status,'refresh_gate':refresh_gate,
+                       'clear_zombie_job':clear_zombie_job}
     for name in ('preflight','decline','confirm_print'):
         fields=dict(COMMON)
         if name=='confirm_print':
             fields.update({vol.Required('bed_clear'):vol.In([True]),vol.Required('start'):'START'})
         hass.services.async_register(DOMAIN,name,act,schema=vol.Schema(fields))
+    hass.services.async_register(DOMAIN,'clear_zombie_job',clear_zombie_job,
+        schema=vol.Schema({vol.Required('job_name'):str,
+                           vol.Required('confirm'):'CLEAR'}))
     # First gate snapshot + live listeners before the entities load, so
     # the button's first write already has the right availability.
     ensure_gate_listeners();refresh_gate()
